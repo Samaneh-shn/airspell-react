@@ -1,0 +1,491 @@
+diff --git a/package.json b/package.json
+index 8b1e3e4..a6f9c7d 100644
+--- a/package.json
++++ b/package.json
+@@ -1,22 +1,22 @@
+ {
+   "name": "airspell-react",
+   "version": "1.0.0",
+   "private": true,
+   "dependencies": {
+-    "@tensorflow-models/handpose": "^0.0.7",
+-    "@tensorflow/tfjs": "^2.8.5",
++    "@tensorflow-models/hand-pose-detection": "^2.0.1",
++    "@mediapipe/hands": "^0.4.1675469240",
+     "react": "^18.2.0",
+     "react-dom": "^18.2.0",
+     "react-scripts": "5.0.1"
+   },
+   "scripts": {
+     "start": "react-scripts start",
+     "build": "react-scripts build",
+     "test": "react-scripts test",
+     "eject": "react-scripts eject"
+   },
+   "browserslist": {
+     "production": [
+       ">0.2%",
+       "not dead",
+       "not op_mini all"
+     ],
+     "development": [
+       "last 1 chrome version",
+       "last 1 firefox version",
+       "last 1 safari version"
+     ]
+   }
+ }
+diff --git a/src/hooks/useHandpose.js b/src/hooks/useHandpose.js
+index 2c2d111..e2a9f6a 100644
+--- a/src/hooks/useHandpose.js
++++ b/src/hooks/useHandpose.js
+@@ -1,51 +1,37 @@
+-import { useEffect, useState } from 'react';
+-import * as tf from '@tensorflow/tfjs-core';                // core only
+-import '@tensorflow/tfjs-backend-webgl';                     // register WebGL backend
+-import '@tensorflow/tfjs-backend-cpu';                       // register CPU backend
+-import * as handpose from '@tensorflow-models/handpose';
+-
+-export default function useHandpose(videoRef) {
+-  const [model, setModel] = useState(null);
+-
+-  useEffect(() => {
+-    let isMounted = true;
+-
+-    async function loadModel() {
+-      // 1️⃣ Try WebGL
+-      try {
+-        await tf.setBackend('webgl');
+-        await tf.ready();
+-        console.log('➤ Using WebGL backend');
+-      } catch (webglError) {
+-        console.warn('⚠️ WebGL failed, falling back to CPU:', webglError);
+-        await tf.setBackend('cpu');
+-        await tf.ready();
+-        console.log('➤ Using CPU backend');
+-      }
+-
+-      // 2️⃣ Load the handpose model from your public folder
+-      try {
+-        const m = await handpose.load({
+-          modelUrl: `${process.env.PUBLIC_URL}/handpose_model/model.json`
+-        });
+-        if (isMounted) {
+-          setModel(m);
+-          console.log('✅ Handpose model loaded');
+-        }
+-      } catch (loadError) {
+-        console.error('❌ Error loading Handpose model:', loadError);
+-      }
+-    }
+-
+-    loadModel();
+-    return () => {
+-      isMounted = false;
+-    };
+-  }, []);
+-
+-  useEffect(() => {
+-    if (!model || !videoRef.current) return;
+-    let rafId;
+-
+-    async function detectOnce() {
+-      try {
+-        const preds = await model.estimateHands(videoRef.current);
+-        // …put your landmarks somewhere or draw them…
+-        rafId = requestAnimationFrame(detectOnce);
+-      } catch (detectError) {
+-        console.error('⚠️ Detection loop halted:', detectError);
+-        // don’t re-schedule—this stops the infinite shader-fail loop
+-      }
+-    }
+-
+-    detectOnce();
+-    return () => cancelAnimationFrame(rafId);
+-  }, [model, videoRef]);
+-
+-  return model;
+-}
++import { useEffect, useState } from 'react';
++import * as handPoseDetection from '@tensorflow-models/hand-pose-detection';
++
++// MediaPipe runtime – no TFHub, no TFJS dependency required here
++export default function useHandpose() {
++  const [detector, setDetector] = useState(null);
++
++  useEffect(() => {
++    let mounted = true;
++    (async () => {
++      try {
++        const det = await handPoseDetection.createDetector(
++          handPoseDetection.SupportedModels.MediaPipeHands,
++          {
++            runtime: 'mediapipe',
++            modelType: 'lite',                 // 'full' for higher quality if needed
++            maxHands: 1,
++            // Pin a stable build of the assets (avoids flaky WASM/CDN changes)
++            solutionPath: 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240',
++          }
++        );
++        if (mounted) setDetector(det);
++      } catch (e) {
++        console.error('❌ createDetector failed:', e);
++      }
++    })();
++    return () => { mounted = false; };
++  }, []);
++
++  return detector;
++}
+diff --git a/src/components/HandTracker.jsx b/src/components/HandTracker.jsx
+index 6a7a5e9..0c5b3d8 100644
+--- a/src/components/HandTracker.jsx
++++ b/src/components/HandTracker.jsx
+@@ -1,123 +1,168 @@
+-import React, { useEffect, useRef } from 'react';
+-import useHandpose from '../hooks/useHandpose';
+-import { smoothPoint } from '../utils/smoothing';
+-
+-export default function HandTracker({
+-  videoRef,
+-  canvasRef,
+-  drawingMode,
+-  paths,
+-  setPaths,
+-  currentPath,
+-  setCurrentPath,
+-  setFeedback
+-}) {
+-  const smoothedPoint = useRef(null);
+-  const lastTime = useRef(Date.now());
+-  const model = useHandpose(videoRef);
+-
+-  // once on mount: start webcam + notify
+-  useEffect(() => {
+-    async function setup() {
+-      try {
+-        const stream = await navigator.mediaDevices.getUserMedia({
+-          video: { width: 640, height: 480 }
+-        });
+-        videoRef.current.srcObject = stream;
+-        await videoRef.current.play();
+-        setFeedback('Model loaded! Press "Toggle Draw Mode" to start.');
+-      } catch (e) {
+-        setFeedback('Error accessing webcam: ' + e.message);
+-      }
+-    }
+-    setup();
+-  }, [videoRef, setFeedback]);
+-
+-  // detection + drawing loop
+-  useEffect(() => {
+-    if (!model || !videoRef.current) return;
+-    let rafId;
+-
+-    async function detectOnce() {
+-      try {
+-        const preds = await model.estimateHands(videoRef.current);
+-
+-        if (preds.length > 0) {
+-          const tip = preds[0].landmarks[8];
+-
+-          // clamp to canvas dimensions
+-          const cw = canvasRef.current.width;
+-          const ch = canvasRef.current.height;
+-          const rawX = Math.max(0, Math.min(tip[0], cw));
+-          const rawY = Math.max(0, Math.min(tip[1], ch));
+-
+-          // ### FLIP your drawing X to match the mirrored video ###
+-          const x = cw - rawX;
+-          const y = rawY;
+-
+-          // smoothing
+-          const sm = smoothPoint(smoothedPoint.current, { x, y });
+-          smoothedPoint.current = sm;
+-
+-          // if in drawing mode, append points
+-          if (drawingMode) {
+-            const now = Date.now();
+-            const lastPoint = currentPath[currentPath.length - 1] || {};
+-            const distX = Math.abs(sm.x - lastPoint.x);
+-            const distY = Math.abs(sm.y - lastPoint.y);
+-
+-            if (
+-              (!lastPoint.x || distX > 5 || distY > 5) &&
+-              now - lastTime.current > 40
+-            ) {
+-              setCurrentPath((cp) => [...cp, sm]);
+-              lastTime.current = now;
+-            }
+-          }
+-        }
+-
+-        // draw everything
+-        redrawCanvas();
+-        rafId = requestAnimationFrame(detectOnce);
+-      } catch (err) {
+-        console.error('Detection stopped:', err);
+-      }
+-    }
+-
+-    function redrawCanvas() {
+-      const ctx = canvasRef.current.getContext('2d');
+-      ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+-
+-      // semi-opaque white background
+-      ctx.fillStyle = 'rgba(255,255,255,0.8)';
+-      ctx.fillRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+-
+-      // draw saved paths
+-      ctx.strokeStyle = '#3498db';
+-      ctx.lineWidth = 5;
+-      paths.forEach((path) => {
+-        if (path.length > 1) {
+-          ctx.beginPath();
+-          ctx.moveTo(path[0].x, path[0].y);
+-          path.slice(1).forEach((p) => ctx.lineTo(p.x, p.y));
+-          ctx.stroke();
+-        }
+-      });
+-
+-      // draw current path if drawing
+-      if (drawingMode && currentPath.length > 1) {
+-        ctx.beginPath();
+-        ctx.moveTo(currentPath[0].x, currentPath[0].y);
+-        currentPath.slice(1).forEach((p) => ctx.lineTo(p.x, p.y));
+-        ctx.stroke();
+-      }
+-
+-      // draw fingertip indicator
+-      if (smoothedPoint.current && drawingMode) {
+-        ctx.beginPath();
+-        ctx.arc(
+-          smoothedPoint.current.x,
+-          smoothedPoint.current.y,
+-          8,
+-          0,
+-          2 * Math.PI
+-        );
+-        ctx.fillStyle = '#e74c3c';
+-        ctx.fill();
+-      }
+-    }
+-
+-    detectOnce();
+-    return () => cancelAnimationFrame(rafId);
+-  }, [
+-    model,
+-    videoRef,
+-    canvasRef,
+-    drawingMode,
+-    paths,
+-    currentPath,
+-    setCurrentPath
+-  ]);
+-
+-  return null;
+-}
++import React, { useEffect, useRef } from 'react';
++import useHandpose from '../hooks/useHandpose';
++import { smoothPoint } from '../utils/smoothing';
++
++export default function HandTracker({
++  videoRef,
++  canvasRef,
++  drawingMode,
++  paths,
++  setPaths,
++  currentPath,
++  setCurrentPath,
++  setFeedback
++}) {
++  const smoothedPoint = useRef(null);
++  const lastTime = useRef(Date.now());
++  const model = useHandpose(); // MediaPipe detector
++
++  // Start webcam once, then sync real sizes to <video> and <canvas>
++  useEffect(() => {
++    let cancelled = false;
++    (async () => {
++      try {
++        const stream = await navigator.mediaDevices.getUserMedia({
++          video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
++          audio: false,
++        });
++        const video = videoRef.current;
++        video.srcObject = stream;
++
++        // Wait until dimensions are known
++        await new Promise((resolve) => {
++          if (video.readyState >= 1) resolve();
++          else video.addEventListener('loadedmetadata', resolve, { once: true });
++        });
++        if (cancelled) return;
++        await video.play();
++
++        // Sync DOM element sizes to actual camera frame (avoid zero-size framebuffer)
++        const w = video.videoWidth || 640;
++        const h = video.videoHeight || 480;
++        video.width = w;
++        video.height = h;
++        const canvas = canvasRef.current;
++        canvas.width = w;
++        canvas.height = h;
++
++        setFeedback('Model loaded! Press "Toggle Draw Mode" to start.');
++      } catch (e) {
++        setFeedback('Error accessing webcam: ' + e.message);
++      }
++    })();
++    return () => { cancelled = true; };
++  }, [videoRef, canvasRef, setFeedback]);
++
++  // detection + drawing loop (guard against 0×0 frames)
++  useEffect(() => {
++    if (!model) return;
++    let rafId;
++
++    const detectOnce = async () => {
++      try {
++        const video = videoRef.current;
++        const canvas = canvasRef.current;
++
++        // Guard: wait until we actually have pixels
++        if (
++          !video ||
++          video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
++          !video.videoWidth ||
++          !video.videoHeight
++        ) {
++          rafId = requestAnimationFrame(detectOnce);
++          return;
++        }
++
++        const hands = await model.estimateHands(video, { flipHorizontal: true });
++        if (hands.length > 0) {
++          const tipKP = hands[0].keypoints?.find(kp => kp.name === 'index_finger_tip');
++          if (tipKP) {
++            const cw = canvas.width;
++            const ch = canvas.height;
++            const rawX = Math.max(0, Math.min(tipKP.x, cw));
++            const rawY = Math.max(0, Math.min(tipKP.y, ch));
++
++            const sm = smoothPoint(smoothedPoint.current, { x: rawX, y: rawY });
++            smoothedPoint.current = sm;
++
++            if (drawingMode) {
++              const now = Date.now();
++              const lastPoint = currentPath[currentPath.length - 1] || {};
++              const distX = Math.abs(sm.x - (lastPoint.x ?? sm.x + 999));
++              const distY = Math.abs(sm.y - (lastPoint.y ?? sm.y + 999));
++              if ((distX > 5 || distY > 5) && now - lastTime.current > 40) {
++                setCurrentPath(cp => [...cp, sm]);
++                lastTime.current = now;
++              }
++            }
++          }
++        }
++
++        redrawCanvas();
++        rafId = requestAnimationFrame(detectOnce);
++      } catch (err) {
++        // Retry on transient WebGL/WASM hiccups
++        const msg = String(err?.message || err);
++        if (
++          msg.includes('Framebuffer is incomplete') ||
++          msg.includes('texImage2D') ||
++          msg.includes('roi->width > 0') ||
++          msg.includes('memory access out of bounds') ||
++          msg.includes('abort')
++        ) {
++          rafId = requestAnimationFrame(detectOnce);
++          return;
++        }
++        console.error('Detection stopped:', err);
++        rafId = requestAnimationFrame(detectOnce);
++      }
++    };
++
++    const redrawCanvas = () => {
++      const canvas = canvasRef.current;
++      const ctx = canvas.getContext('2d');
++      ctx.clearRect(0, 0, canvas.width, canvas.height);
++
++      ctx.fillStyle = 'rgba(255,255,255,0.8)';
++      ctx.fillRect(0, 0, canvas.width, canvas.height);
++
++      ctx.strokeStyle = '#3498db';
++      ctx.lineWidth = 5;
++      paths.forEach((path) => {
++        if (path.length > 1) {
++          ctx.beginPath();
++          ctx.moveTo(path[0].x, path[0].y);
++          path.slice(1).forEach((p) => ctx.lineTo(p.x, p.y));
++          ctx.stroke();
++        }
++      });
++
++      if (drawingMode && currentPath.length > 1) {
++        ctx.beginPath();
++        ctx.moveTo(currentPath[0].x, currentPath[0].y);
++        currentPath.slice(1).forEach((p) => ctx.lineTo(p.x, p.y));
++        ctx.stroke();
++      }
++
++      if (smoothedPoint.current && drawingMode) {
++        ctx.beginPath();
++        ctx.arc(smoothedPoint.current.x, smoothedPoint.current.y, 8, 0, 2 * Math.PI);
++        ctx.fillStyle = '#e74c3c';
++        ctx.fill();
++      }
++    };
++
++    detectOnce();
++    return () => cancelAnimationFrame(rafId);
++  }, [model, videoRef, canvasRef, drawingMode, paths, currentPath, setCurrentPath]);
++
++  return null;
++}
+diff --git a/src/App.jsx b/src/App.jsx
+index 3dbe7a1..2a2f6a8 100644
+--- a/src/App.jsx
++++ b/src/App.jsx
+@@ -25,27 +25,27 @@ export default function App() {
+   // 2️⃣ Toggle Draw Mode: ON → start a new path; OFF → finalize that path into `paths`
+-  const handleToggleDraw = () => {
+-    if (!drawingMode) {
+-      // Was OFF → turn ON: begin fresh currentPath and placeholder in paths
+-      setDrawingMode(true);
+-      setFeedback('Drawing mode ON. Move your finger to draw.');
+-      setCurrentPath([]);
+-      setPaths(prev => [...prev, []]);
+-    } else {
+-      // Was ON → turn OFF: commit currentPath into last entry of paths
+-      setDrawingMode(false);
+-      setFeedback('Drawing mode OFF. Press again to resume.');
+-      setPaths(prev => {
+-        if (prev.length === 0) return prev;
+-        const updated = [...prev];
+-        updated[updated.length - 1] = currentPath;
+-        return updated;
+-      });
+-      setCurrentPath([]); // reset for next time
+-    }
+-  };
++  const handleToggleDraw = () => {
++    if (!drawingMode) {
++      // Resume drawing: start a fresh in-progress path only
++      setDrawingMode(true);
++      setFeedback('Drawing mode ON. Move your finger to draw.');
++      setCurrentPath([]);             // do not touch existing paths
++    } else {
++      // Pause drawing: commit in-progress path to `paths` if it has points
++      setDrawingMode(false);
++      setFeedback('Drawing mode OFF. Press again to resume.');
++      if (currentPath.length > 1) {
++        setPaths(prev => [...prev, currentPath]);
++        setRedoStack([]);             // optional: invalidate redo after new commit
++      }
++      setCurrentPath([]);
++    }
++  };
